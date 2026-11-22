@@ -72,15 +72,21 @@ static void * cpu_routine(void * args) {
 		if (proc == NULL) {
 			/* No process is running, the we load new process from
 		 	* ready queue */
+			int loader_done = done;   /* read BEFORE get_proc(): done==1 means nothing new will ever be queued */
 			proc = get_proc();
 			if (proc == NULL) {
-                           next_slot(timer_id);
-                           continue; /* First load failed. skip dummy load */
-                        }
+				if (loader_done) {
+					printf("\tCPU %d stopped\n", id);
+					break;
+				}
+				next_slot(timer_id);
+				continue; /* First load failed. skip dummy load */
+			}
 		}else if (proc->pc == proc->code->size) {
 			/* The porcess has finish it job */
 			printf("\tCPU %d: Processed %2d has finished\n",
 				id ,proc->pid);
+			finish_proc(proc);
 			free(proc);
 			proc = get_proc();
 			time_left = 0;

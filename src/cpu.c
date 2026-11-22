@@ -67,6 +67,25 @@ int write(
 	return write_mem(proc->regs[destination] + offset, proc, data);
 }
 
+#ifdef MM_PAGING
+/* READ in paging mode. libread() hands the byte back through a pointer, so it
+ * is received in a local variable and then copied into the destination register
+ * (the old code passed a pointer into a local copy of the instruction and the
+ * value was lost). Registers are numbered 0..9. */
+static int paging_read(struct pcb_t *proc, arg_t source, arg_t offset, arg_t destination)
+{
+	uint32_t data = 0;
+	int stat = libread(proc, source, offset, &data);
+
+	if (stat != 0)
+		return stat;
+	if (destination >= sizeof(proc->regs) / sizeof(proc->regs[0]))
+		return 1;	/* invalid destination register */
+	proc->regs[destination] = data;
+	return 0;
+}
+#endif
+
 int run(struct pcb_t *proc)
 {
 	/* Check if Program Counter point to the proper instruction */
@@ -113,7 +132,7 @@ switch (ins.opcode)
 		break;
 	case READ:
 #ifdef MM_PAGING
-		stat = libread(proc, ins.arg_0, ins.arg_1, (uint32_t*) &ins.arg_2);
+		stat = paging_read(proc, ins.arg_0, ins.arg_1, ins.arg_2);
 #else
 		stat = read(proc, ins.arg_0, ins.arg_1, ins.arg_2);
 #endif

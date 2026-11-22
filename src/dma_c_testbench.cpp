@@ -35,16 +35,33 @@
 #include "Vdma_top.h"
 #include "Vdma_top__Dpi.h"  
 
-#if DMA_MAIN == 1
 extern "C" {
 #include "common.h"
 #include "os-mm.h"
+void sysbus_bind_os_mem(void* ptr, size_t size_bytes);
+void sysbus_dma_reset_done(void);
+void sysbus_dma_wait_done(void);
 }
-#endif
 
 // RTL Direct Test - Drive Verilator RTL directly
 extern "C" int dpi_rtl_dma_copy(uint64_t src_offset, uint64_t dst_offset, uint64_t length);
 extern "C" int dpi_rtl_dma_is_available(void);
+
+static void print_preview_bytes(const char* label, const uint8_t* ptr, size_t avail) {
+    uint8_t b[8] = {0};
+    size_t n = avail < 8 ? avail : 8;
+    if (ptr && n > 0) {
+        memcpy(b, ptr, n);
+    }
+    printf("  %s[0] = 0x%02x, %s[1] = 0x%02x\n"
+           "  %s[2] = 0x%02x, %s[3] = 0x%02x\n"
+           "  %s[4] = 0x%02x, %s[5] = 0x%02x\n"
+           "  %s[6] = 0x%02x, %s[7] = 0x%02x\n",
+           label, b[0], label, b[1],
+           label, b[2], label, b[3],
+           label, b[4], label, b[5],
+           label, b[6], label, b[7]);
+}
 
 /*
  * dpi_dma_copy - perform DMA copy via DPI
@@ -55,75 +72,86 @@ extern "C" int dpi_rtl_dma_is_available(void);
 int dpi_dma_copy(struct pcb_t *caller, uint64_t src_offset, uint64_t dst_offset, uint64_t length) {
     void *src = NULL;
     void *dst = NULL;
-    //struct krnl_t *krnl = caller->krnl;
+    size_t total_size = 0;
 
     if (memory_bank_is_available()) {
         printf("dma_testbench modeo with dpi_dma_copy from memory bank\n");
+        total_size = memory_bank_get_size();
+        if (src_offset > total_size || length > total_size - src_offset ||
+            dst_offset > total_size || length > total_size - dst_offset) {
+            printf("dpi_dma_copy: offset/length out of memory bank bounds (size=%zu)\n", total_size);
+            return -1;
+        }
         src = memory_bank_get_ptr(src_offset);
         dst = memory_bank_get_ptr(dst_offset);
+
+        if (src && length > 0) {
+            uint8_t* psrc = (uint8_t*)src;
+            uint64_t pattern_length = (length <= 255) ? length : 255;
+            for (uint64_t i = 0; i < length; i++) {
+                // Pattern cycles through 0x01 to min(length, 255)
+                psrc[i] = (uint8_t)((i % pattern_length) + 1);
+            }
+        }
     } else {
-        /*
-         * TODO: map system OS memory address
-         */
-        //printf("dma_testbench modeo with OS memory address\n");
-        //src =  krnl->...
-        //dst =  krnl->...
+        if (!caller || !caller->krnl || !caller->krnl->mram || !caller->krnl->mram->storage) {
+            printf("dpi_dma_copy: invalid OS kernel mram context\n");
+            return -1;
+        }
+        struct memphy_struct *mram = caller->krnl->mram;
+        if (mram->maxsz <= 0) {
+            printf("dpi_dma_copy: invalid OS mram size (%d)\n", mram->maxsz);
+            return -1;
+        }
+        total_size = (size_t)mram->maxsz;
+        if (src_offset > total_size || length > total_size - src_offset ||
+            dst_offset > total_size || length > total_size - dst_offset) {
+            printf("dpi_dma_copy: offset/length out of OS mram bounds (size=%zu)\n", total_size);
+            return -1;
+        }
+
+        printf("dma_testbench mode with OS memory address\n");
+        sysbus_bind_os_mem(mram->storage, total_size);
+        src = (uint8_t*)mram->storage + src_offset;
+        dst = (uint8_t*)mram->storage + dst_offset;
     }
 
-    printf("dpi_dma_copy: src=%llu, dst=%llu, len=%llu\n", 
-		    (unsigned long long) src_offset, 
-		    (unsigned long long) dst_offset,
-		    (unsigned long long) length);
-
-    uint8_t* psrc = (uint8_t*)src;
-    uint64_t pattern_length = (length <= 255) ? length : 255;
-    
-    for (uint64_t i = 0; i < length; i++) {
-        // Pattern cycles through 0x01 to min(length, 255)
-        psrc[i] = (uint8_t)((i % pattern_length) + 1);
+    if (!src || !dst) {
+        printf("dpi_dma_copy: failed to resolve src/dst pointers\n");
+        return -1;
     }
+
+    printf("dpi_dma_copy: src=%llu, dst=%llu, len=%llu\n",
+           (unsigned long long)src_offset,
+           (unsigned long long)dst_offset,
+           (unsigned long long)length);
+
+    size_t src_avail = total_size - (size_t)src_offset;
+    size_t dst_avail = total_size - (size_t)dst_offset;
 
     printf("Before copy:\n");
-    printf("  src[0] = 0x%02x, src[1] = 0x%02x\n"
-           "  src[2] = 0x%02x, src[3] = 0x%02x\n"
-           "  src[4] = 0x%02x, src[5] = 0x%02x\n"
-           "  src[6] = 0x%02x, src[7] = 0x%02x\n",
-           ((uint8_t*)src)[0], ((uint8_t*)src)[1],
-           ((uint8_t*)src)[2], ((uint8_t*)src)[3],
-           ((uint8_t*)src)[4], ((uint8_t*)src)[5],
-           ((uint8_t*)src)[6], ((uint8_t*)src)[7]);
-    printf("  dst[0] = 0x%02x, dst[1] = 0x%02x\n"
-           "  dst[2] = 0x%02x, dst[3] = 0x%02x\n"
-           "  dst[4] = 0x%02x, dst[5] = 0x%02x\n"
-           "  dst[6] = 0x%02x, dst[7] = 0x%02x\n",
-           ((uint8_t*)dst)[0], ((uint8_t*)dst)[1],
-           ((uint8_t*)dst)[2], ((uint8_t*)dst)[3],
-           ((uint8_t*)dst)[4], ((uint8_t*)dst)[5],
-           ((uint8_t*)dst)[6], ((uint8_t*)dst)[7]);
+    print_preview_bytes("src", (const uint8_t*)src, src_avail);
+    print_preview_bytes("dst", (const uint8_t*)dst, dst_avail);
 
     printf("\nCalling RTL DMA...\n");
-    
+
+    sysbus_dma_reset_done();
+
     // Call the RTL DMA function directly with provided parameters
     int result = dpi_rtl_dma_copy(src_offset, dst_offset, length);
-    
+    if (result == 0) {
+        // Ensure dma_done_callback() has signaled completion
+        sysbus_dma_wait_done();
+        if (length > 0 && memcmp(src, dst, (size_t)length) != 0) {
+            printf("dpi_dma_copy: verification mismatch between src and dst\n");
+            result = -1;
+        }
+    }
+
     printf("\nAfter copy:\n");
-    printf("  src[0] = 0x%02x, src[1] = 0x%02x\n"
-           "  src[2] = 0x%02x, src[3] = 0x%02x\n"
-           "  src[4] = 0x%02x, src[5] = 0x%02x\n"
-           "  src[6] = 0x%02x, src[7] = 0x%02x\n",
-           ((uint8_t*)src)[0], ((uint8_t*)src)[1],
-           ((uint8_t*)src)[2], ((uint8_t*)src)[3],
-           ((uint8_t*)src)[4], ((uint8_t*)src)[5],
-           ((uint8_t*)src)[6], ((uint8_t*)src)[7]);
-    printf("  dst[0] = 0x%02x, dst[1] = 0x%02x\n"
-           "  dst[2] = 0x%02x, dst[3] = 0x%02x\n"
-           "  dst[4] = 0x%02x, dst[5] = 0x%02x\n"
-           "  dst[6] = 0x%02x, dst[7] = 0x%02x\n",
-           ((uint8_t*)dst)[0], ((uint8_t*)dst)[1],
-           ((uint8_t*)dst)[2], ((uint8_t*)dst)[3],
-           ((uint8_t*)dst)[4], ((uint8_t*)dst)[5],
-           ((uint8_t*)dst)[6], ((uint8_t*)dst)[7]);
-    
+    print_preview_bytes("src", (const uint8_t*)src, src_avail);
+    print_preview_bytes("dst", (const uint8_t*)dst, dst_avail);
+
     return result;
 }
 
@@ -133,21 +161,20 @@ int dpi_dma_copy(struct pcb_t *caller, uint64_t src_offset, uint64_t dst_offset,
  * destination: destination memory
  * length: number of bytes to copy
  */
-extern "C" int do_dma(struct pcb_t *caller,uint64_t source, uint64_t destination, uint64_t length) {
-    
-    int test_errors = 0;
+extern "C" int do_dma(struct pcb_t *caller, uint64_t source, uint64_t destination, uint64_t length) {
+    std::atomic<int> test_errors{0};
 
-    /* Perform DMA copy using DPI with provided caller and parameters */
-    test_errors += dpi_dma_copy(caller, source, destination, length);
+    /* Perform asynchronous DMA copy on a co-processor worker thread */
+    std::thread dma_thread([&]() {
+        int rc = dpi_dma_copy(caller, source, destination, length);
+        if (rc != 0) {
+            test_errors.store(rc);
+        }
+    });
 
-    /*
-     * TODO: This asynchronous implementation of DMA
-     *        DMA completion callback is not yet implemented in this testbench
-     */
-    // Install callback handler
-    //dma_done_callback();  // Call the callback to signal DMA completion
+    dma_thread.join();
 
-    return test_errors;
+    return test_errors.load();
 }
 
 #if DMA_MAIN == 1
@@ -205,6 +232,8 @@ int main(int argc, char** argv) {
     int result = do_dma(caller, source, destination, length);
 
     // Cleanup
+    rtl_dma_cleanup_simulation();
+    memory_bank_cleanup();
     free(caller->krnl->active_mswp);
     free(caller->krnl->mram);
     free(caller->krnl->mm);

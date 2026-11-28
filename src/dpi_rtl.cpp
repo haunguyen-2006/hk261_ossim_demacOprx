@@ -19,6 +19,8 @@
 #include <cstring>
 #include <mutex>
 
+extern "C" void sysbus_set_dma_window(int active, uint64_t destination, uint64_t length);
+
 // DMA RTL simulation structures
 static Vdma_top* top = nullptr;
 static VerilatedContext* context = nullptr;
@@ -94,6 +96,9 @@ extern "C" int dpi_rtl_dma_copy(uint64_t source, uint64_t destination, uint64_t 
         }
     }
 
+    if (length > UINT32_MAX) return -1;
+    sysbus_set_dma_window(1, destination, length);
+
     // Reset
     top->clk = 0;
     top->rst_n = 0;
@@ -136,7 +141,9 @@ extern "C" int dpi_rtl_dma_copy(uint64_t source, uint64_t destination, uint64_t 
         cycle++;
     }
 
-    // ch_done is high now. Keep clocking (1 full cycle) with ch_enable still asserted
+    const bool completed = top->ch_done && !top->ch_error && top->ch_bytes_transferred == length;
+
+    // On completion, Keep clocking (1 full cycle) with ch_enable still asserted
     // so dma_done_callback() triggers on the next rising edge.
     for (int i = 0; i < 2; i++) {
         top->clk ^= 1;
@@ -161,7 +168,8 @@ extern "C" int dpi_rtl_dma_copy(uint64_t source, uint64_t destination, uint64_t 
         }
     }
 
-    return top->ch_done ? 0 : -1;
+    sysbus_set_dma_window(0, 0, 0);
+    return completed ? 0 : -1;
 }
 
 

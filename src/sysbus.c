@@ -35,11 +35,25 @@ static int g_bank_count = 0;
 static uint8_t* g_os_mem_ptr = NULL;
 static size_t g_os_mem_size = 0;
 
+// Legacy DPI writes carry a whole word and no byte-enable mask. Record the
+// descriptor on the RTL thread so its last write respects the byte count.
+static _Thread_local int dma_window_active;
+static _Thread_local uint64_t dma_destination;
+static _Thread_local uint64_t dma_length;
+
+void sysbus_set_dma_window(int active, uint64_t destination, uint64_t length) {
+    dma_window_active = active;
+    dma_destination = destination;
+    dma_length = length;
+}
+
 // Synchronization for bus access and asynchronous DMA completion
 static pthread_mutex_t g_bus_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_dma_sync_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t  g_dma_done_cond = PTHREAD_COND_INITIALIZER;
 static int             g_dma_done_flag = 0;
+static uint64_t        g_dma_submitted = 0;
+static uint64_t        g_dma_finished = 0;
 static void (*g_dma_user_cb)(void) = NULL;
 
 // Initialize a memory bank with given size in bytes
@@ -164,9 +178,25 @@ void sysbus_dma_reset_done(void) {
     pthread_mutex_unlock(&g_dma_sync_lock);
 }
 
+// Snapshot the queue when waiting, so a previous IRQ cannot satisfy a new
+// request and later submissions cannot keep an existing waiter blocked.
+void sysbus_dma_submitted(void) {
+    pthread_mutex_lock(&g_dma_sync_lock);
+    ++g_dma_submitted;
+    pthread_mutex_unlock(&g_dma_sync_lock);
+}
+
+void sysbus_dma_finished(void) {
+    pthread_mutex_lock(&g_dma_sync_lock);
+    ++g_dma_finished;
+    pthread_cond_broadcast(&g_dma_done_cond);
+    pthread_mutex_unlock(&g_dma_sync_lock);
+}
+
 void sysbus_dma_wait_done(void) {
     pthread_mutex_lock(&g_dma_sync_lock);
-    while (!g_dma_done_flag) {
+    uint64_t target = g_dma_submitted;
+    while (target ? g_dma_finished < target : !g_dma_done_flag) {
         pthread_cond_wait(&g_dma_done_cond, &g_dma_sync_lock);
     }
     pthread_mutex_unlock(&g_dma_sync_lock);
@@ -222,6 +252,15 @@ int dpi_bank_write32_legacy(long long offset, int value) {
         size_t avail = total_size - (size_t)offset;
         if (avail > 4) {
             avail = 4;
+        }
+        if (dma_window_active) {
+            uint64_t addr = (uint64_t)offset;
+            if (addr < dma_destination || addr - dma_destination >= dma_length) {
+                pthread_mutex_unlock(&g_bus_lock);
+                return -1;
+            }
+            uint64_t remaining = dma_length - (addr - dma_destination);
+            if (remaining < avail) avail = (size_t)remaining;
         }
         memcpy(dst, &value, avail);
         rc = 0;

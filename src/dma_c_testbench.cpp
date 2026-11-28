@@ -25,156 +25,114 @@
 #include <cstdlib>
 #include <cstdint>
 #include <cstring>
-#include <cstdbool>
+#include <condition_variable>
+#include <future>
+#include <mutex>
+#include <queue>
 #include <thread>
-#include <atomic>
-
-// Generated DPI functions from RTL
-#include <verilated.h>
-#include <verilated_vcd_c.h>
-#include "Vdma_top.h"
-#include "Vdma_top__Dpi.h"  
+#include <vector>
 
 extern "C" {
 #include "common.h"
 #include "os-mm.h"
 void sysbus_bind_os_mem(void* ptr, size_t size_bytes);
-void sysbus_dma_reset_done(void);
-void sysbus_dma_wait_done(void);
+void sysbus_dma_submitted(void);
+void sysbus_dma_finished(void);
 }
 
-// RTL Direct Test - Drive Verilator RTL directly
-extern "C" int dpi_rtl_dma_copy(uint64_t src_offset, uint64_t dst_offset, uint64_t length);
-extern "C" int dpi_rtl_dma_is_available(void);
+// One worker owns the simulated DMA channel. Drain accepted transfers on shutdown.
+class DmaChannel {
+    std::mutex lock;
+    std::condition_variable ready;
+    std::queue<std::packaged_task<int()>> requests;
+    bool stopping = false;
+    std::thread worker;
 
-static void print_preview_bytes(const char* label, const uint8_t* ptr, size_t avail) {
-    uint8_t b[8] = {0};
-    size_t n = avail < 8 ? avail : 8;
-    if (ptr && n > 0) {
-        memcpy(b, ptr, n);
-    }
-    printf("  %s[0] = 0x%02x, %s[1] = 0x%02x\n"
-           "  %s[2] = 0x%02x, %s[3] = 0x%02x\n"
-           "  %s[4] = 0x%02x, %s[5] = 0x%02x\n"
-           "  %s[6] = 0x%02x, %s[7] = 0x%02x\n",
-           label, b[0], label, b[1],
-           label, b[2], label, b[3],
-           label, b[4], label, b[5],
-           label, b[6], label, b[7]);
-}
-
-/*
- * dpi_dma_copy - perform DMA copy via DPI
- * src_offset: source memory offset
- * dst_offset: destination memory offset
- * length: number of bytes to copy
- */
-int dpi_dma_copy(struct pcb_t *caller, uint64_t src_offset, uint64_t dst_offset, uint64_t length) {
-    void *src = NULL;
-    void *dst = NULL;
-    size_t total_size = 0;
-
-    if (memory_bank_is_available()) {
-        printf("dma_testbench modeo with dpi_dma_copy from memory bank\n");
-        total_size = memory_bank_get_size();
-        if (src_offset > total_size || length > total_size - src_offset ||
-            dst_offset > total_size || length > total_size - dst_offset) {
-            printf("dpi_dma_copy: offset/length out of memory bank bounds (size=%zu)\n", total_size);
-            return -1;
-        }
-        src = memory_bank_get_ptr(src_offset);
-        dst = memory_bank_get_ptr(dst_offset);
-
-        if (src && length > 0) {
-            uint8_t* psrc = (uint8_t*)src;
-            uint64_t pattern_length = (length <= 255) ? length : 255;
-            for (uint64_t i = 0; i < length; i++) {
-                // Pattern cycles through 0x01 to min(length, 255)
-                psrc[i] = (uint8_t)((i % pattern_length) + 1);
+    void run() {
+        for (;;) {
+            std::packaged_task<int()> request;
+            {
+                std::unique_lock<std::mutex> guard(lock);
+                ready.wait(guard, [&] { return stopping || !requests.empty(); });
+                if (requests.empty()) break;
+                request = std::move(requests.front());
+                requests.pop();
             }
+            request();
         }
-    } else {
-        if (!caller || !caller->krnl || !caller->krnl->mram || !caller->krnl->mram->storage) {
-            printf("dpi_dma_copy: invalid OS kernel mram context\n");
-            return -1;
-        }
-        struct memphy_struct *mram = caller->krnl->mram;
-        if (mram->maxsz <= 0) {
-            printf("dpi_dma_copy: invalid OS mram size (%d)\n", mram->maxsz);
-            return -1;
-        }
-        total_size = (size_t)mram->maxsz;
-        if (src_offset > total_size || length > total_size - src_offset ||
-            dst_offset > total_size || length > total_size - dst_offset) {
-            printf("dpi_dma_copy: offset/length out of OS mram bounds (size=%zu)\n", total_size);
-            return -1;
-        }
-
-        printf("dma_testbench mode with OS memory address\n");
-        sysbus_bind_os_mem(mram->storage, total_size);
-        src = (uint8_t*)mram->storage + src_offset;
-        dst = (uint8_t*)mram->storage + dst_offset;
+        rtl_dma_cleanup_simulation();
     }
 
-    if (!src || !dst) {
-        printf("dpi_dma_copy: failed to resolve src/dst pointers\n");
+public:
+    DmaChannel() : worker(&DmaChannel::run, this) {}
+    ~DmaChannel() {
+        {
+            std::lock_guard<std::mutex> guard(lock);
+            stopping = true;
+        }
+        ready.notify_one();
+        worker.join();
+    }
+
+    void submit(std::packaged_task<int()> request) {
+        {
+            std::lock_guard<std::mutex> guard(lock);
+            requests.push(std::move(request));
+            sysbus_dma_submitted();
+        }
+        ready.notify_one();
+    }
+};
+
+static int submit_dma(struct pcb_t *caller, uint64_t src, uint64_t dst,
+                      uint64_t length, std::future<int>* completion) {
+    // Capture physical RAM, whose lifetime spans DMA, instead of retaining the PCB.
+    void* storage = nullptr;
+    size_t size = memory_bank_get_size();
+    if (!size) {
+        if (!caller || !caller->krnl || !caller->krnl->mram) return -1;
+        auto* ram = caller->krnl->mram;
+        if (!ram->storage || ram->maxsz <= 0) return -1;
+        storage = ram->storage;
+        size = static_cast<size_t>(ram->maxsz);
+    }
+    if (length > UINT32_MAX || src > size || length > size - src ||
+        dst > size || length > size - dst) {
+        fprintf(stderr, "DMA descriptor exceeds memory or transfer size\n");
         return -1;
     }
 
-    printf("dpi_dma_copy: src=%llu, dst=%llu, len=%llu\n",
-           (unsigned long long)src_offset,
-           (unsigned long long)dst_offset,
-           (unsigned long long)length);
+    // The RTL copies forward, so an overlapping destination above the
+    // source would replace bytes that the next bus read still needs.
+    if (dst > src && dst - src < length) return -1;
 
-    size_t src_avail = total_size - (size_t)src_offset;
-    size_t dst_avail = total_size - (size_t)dst_offset;
-
-    printf("Before copy:\n");
-    print_preview_bytes("src", (const uint8_t*)src, src_avail);
-    print_preview_bytes("dst", (const uint8_t*)dst, dst_avail);
-
-    printf("\nCalling RTL DMA...\n");
-
-    sysbus_dma_reset_done();
-
-    // Call the RTL DMA function directly with provided parameters
-    int result = dpi_rtl_dma_copy(src_offset, dst_offset, length);
-    if (result == 0) {
-        // Ensure dma_done_callback() has signaled completion
-        sysbus_dma_wait_done();
-        if (length > 0 && memcmp(src, dst, (size_t)length) != 0) {
-            printf("dpi_dma_copy: verification mismatch between src and dst\n");
-            result = -1;
-        }
+    try {
+        static DmaChannel channel;
+        std::packaged_task<int()> request([=] {
+            sysbus_bind_os_mem(storage, size);
+            int rc = dpi_rtl_dma_copy(src, dst, length);
+            if (rc != 0) fprintf(stderr, "DMA transfer failed\n");
+            sysbus_dma_finished();
+            return rc;
+        });
+        if (completion) *completion = request.get_future();
+        channel.submit(std::move(request));
+    } catch (const std::exception& e) {
+        fprintf(stderr, "Cannot submit DMA: %s\n", e.what());
+        return -1;
     }
-
-    printf("\nAfter copy:\n");
-    print_preview_bytes("src", (const uint8_t*)src, src_avail);
-    print_preview_bytes("dst", (const uint8_t*)dst, dst_avail);
-
-    return result;
+    return 0;
 }
 
-/*
- * do_dma - perform DMA function
- * source: source memory
- * destination: destination memory
- * length: number of bytes to copy
- */
-extern "C" int do_dma(struct pcb_t *caller, uint64_t source, uint64_t destination, uint64_t length) {
-    std::atomic<int> test_errors{0};
+// Synchronous test entry point; the CPU uses do_dma to submit without waiting.
+int dpi_dma_copy(struct pcb_t *caller, uint64_t src, uint64_t dst, uint64_t length) {
+    std::future<int> completion;
+    if (submit_dma(caller, src, dst, length, &completion) != 0) return -1;
+    return completion.get();
+}
 
-    /* Perform asynchronous DMA copy on a co-processor worker thread */
-    std::thread dma_thread([&]() {
-        int rc = dpi_dma_copy(caller, source, destination, length);
-        if (rc != 0) {
-            test_errors.store(rc);
-        }
-    });
-
-    dma_thread.join();
-
-    return test_errors.load();
+extern "C" int do_dma(struct pcb_t *caller, uint64_t src, uint64_t dst, uint64_t length) {
+    return submit_dma(caller, src, dst, length, nullptr);
 }
 
 #if DMA_MAIN == 1
@@ -203,43 +161,24 @@ int main(int argc, char** argv) {
     printf("Running dma_testbench source=0x%llx, destination=0x%llx, length=%llu\n",
            (unsigned long long)source, (unsigned long long)destination, (unsigned long long)length);
 
-    /*
-     * Initialize the system memory bank
-     * This is necessary to independent standalone dma_testbench build .
-     */
-    memory_bank_init(1024 * 1024);
-
-    /* Initialize the internal Verilator RTL simulation
-     * This is necessary to ensure that the RTL simulation is ready for DPI calls.
-     */
-    if (rtl_dma_init_simulation() != 0) {
-        printf("Cannot initialize RTL simulation\n");
-        return 1;
+    const size_t size = 1024 * 1024;
+    if (memory_bank_init(size) == MEMORY_BANK_INVALID) return 1;
+    auto* bank = static_cast<uint8_t*>(memory_bank_get_ptr(0));
+    // Give the source and the surrounding bytes distinct values. Verify the
+    // entire bank against a snapshot so an oversized final write is visible.
+    for (size_t i = 0; i < size; ++i) bank[i] = static_cast<uint8_t>(i % 251);
+    std::vector<uint8_t> expected(bank, bank + size);
+    if (source <= size && length <= size - source &&
+        destination <= size && length <= size - destination) {
+        memmove(expected.data() + destination, expected.data() + source, length);
     }
-
-    /*
-    * Create process control block for the caller
-    * Properly initialize all required fields
-    */
-    struct pcb_t *caller = (struct pcb_t *)calloc(1, sizeof(struct pcb_t));
-    caller->krnl = (struct krnl_t *)calloc(1, sizeof(struct krnl_t));
-    caller->krnl->mm = (struct mm_struct *)calloc(1, sizeof(struct mm_struct));
-    caller->krnl->mram = (struct memphy_struct *)calloc(1, sizeof(struct memphy_struct));
-    caller->krnl->active_mswp = (struct memphy_struct *)calloc(1, sizeof(struct memphy_struct));
-    caller->mm = caller->krnl->mm;
-    caller->pid = 0;  // Set a default PID
-
-    int result = do_dma(caller, source, destination, length);
-
-    // Cleanup
-    rtl_dma_cleanup_simulation();
+    int result = dpi_dma_copy(nullptr, source, destination, length);
+    if (result == 0 && memcmp(bank, expected.data(), size) != 0) {
+        fprintf(stderr, "DMA data verification failed\n");
+        result = -1;
+    }
+    if (result == 0) printf("DMA data verified\n");
     memory_bank_cleanup();
-    free(caller->krnl->active_mswp);
-    free(caller->krnl->mram);
-    free(caller->krnl->mm);
-    free(caller->krnl);
-    free(caller);
-
-    return result;
+    return result == 0 ? 0 : 1;
 }
 #endif

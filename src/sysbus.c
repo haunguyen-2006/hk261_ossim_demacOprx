@@ -14,6 +14,7 @@
 #include <string.h>
 #include <stdint.h>
 #include <stdbool.h>
+#include <pthread.h>
 #include "sysbus.h"
 
 // Maximum number of memory banks supported
@@ -29,6 +30,31 @@ typedef struct {
 // Array of memory banks
 static memory_bank_t_struct g_banks[MAX_MEMORY_BANKS] = {0};
 static int g_bank_count = 0;
+
+// External OS physical memory binding (used when standalone memory_bank is not initialized)
+static uint8_t* g_os_mem_ptr = NULL;
+static size_t g_os_mem_size = 0;
+
+// Legacy DPI writes carry a whole word and no byte-enable mask. Record the
+// descriptor on the RTL thread so its last write respects the byte count.
+static _Thread_local int dma_window_active;
+static _Thread_local uint64_t dma_destination;
+static _Thread_local uint64_t dma_length;
+
+void sysbus_set_dma_window(int active, uint64_t destination, uint64_t length) {
+    dma_window_active = active;
+    dma_destination = destination;
+    dma_length = length;
+}
+
+// Synchronization for bus access and asynchronous DMA completion
+static pthread_mutex_t g_bus_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_dma_sync_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_dma_done_cond = PTHREAD_COND_INITIALIZER;
+static int             g_dma_done_flag = 0;
+static uint64_t        g_dma_submitted = 0;
+static uint64_t        g_dma_finished = 0;
+static void (*g_dma_user_cb)(void) = NULL;
 
 // Initialize a memory bank with given size in bytes
 memory_bank_t memory_bank_init(size_t size_bytes) {
@@ -95,7 +121,7 @@ int memory_bank_is_available(void) {
 
 // Get pointer to locate data at offset
 void* memory_bank_get_ptr(uint64_t offset) {
-    if (offset >= g_banks[0].size) {
+    if (!g_banks[0].initialized || g_banks[0].data == NULL || offset >= g_banks[0].size) {
         return NULL;
     }
 
@@ -104,42 +130,144 @@ void* memory_bank_get_ptr(uint64_t offset) {
 
 // Get bank size in bytes
 size_t memory_bank_get_size() {
+    if (!g_banks[0].initialized) {
+        return 0;
+    }
     return g_banks[0].size;
 }
 
+// Resolve bus offset to either standalone memory bank or bound OS physical memory
+static uint8_t* sysbus_resolve_ptr(uint64_t offset, size_t* total_size) {
+    if (g_banks[0].initialized && g_banks[0].data != NULL) {
+        if (offset >= g_banks[0].size) {
+            return NULL;
+        }
+        if (total_size) {
+            *total_size = g_banks[0].size;
+        }
+        return g_banks[0].data + offset;
+    }
+
+    if (g_os_mem_ptr != NULL && g_os_mem_size > 0) {
+        if (offset >= g_os_mem_size) {
+            return NULL;
+        }
+        if (total_size) {
+            *total_size = g_os_mem_size;
+        }
+        return g_os_mem_ptr + offset;
+    }
+
+    return NULL;
+}
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
+void sysbus_bind_os_mem(void* ptr, size_t size_bytes) {
+    pthread_mutex_lock(&g_bus_lock);
+    g_os_mem_ptr = (uint8_t*)ptr;
+    g_os_mem_size = size_bytes;
+    pthread_mutex_unlock(&g_bus_lock);
+}
+
+void sysbus_dma_reset_done(void) {
+    pthread_mutex_lock(&g_dma_sync_lock);
+    g_dma_done_flag = 0;
+    pthread_mutex_unlock(&g_dma_sync_lock);
+}
+
+// Snapshot the queue when waiting, so a previous IRQ cannot satisfy a new
+// request and later submissions cannot keep an existing waiter blocked.
+void sysbus_dma_submitted(void) {
+    pthread_mutex_lock(&g_dma_sync_lock);
+    ++g_dma_submitted;
+    pthread_mutex_unlock(&g_dma_sync_lock);
+}
+
+void sysbus_dma_finished(void) {
+    pthread_mutex_lock(&g_dma_sync_lock);
+    ++g_dma_finished;
+    pthread_cond_broadcast(&g_dma_done_cond);
+    pthread_mutex_unlock(&g_dma_sync_lock);
+}
+
+void sysbus_dma_wait_done(void) {
+    pthread_mutex_lock(&g_dma_sync_lock);
+    uint64_t target = g_dma_submitted;
+    while (target ? g_dma_finished < target : !g_dma_done_flag) {
+        pthread_cond_wait(&g_dma_done_cond, &g_dma_sync_lock);
+    }
+    pthread_mutex_unlock(&g_dma_sync_lock);
+}
+
+void sysbus_dma_register_callback(void (*cb)(void)) {
+    pthread_mutex_lock(&g_dma_sync_lock);
+    g_dma_user_cb = cb;
+    pthread_mutex_unlock(&g_dma_sync_lock);
+}
+
 /**
  * DPI Callback: Called from RTL when DMA read access
  */
 int dpi_bank_read32_legacy(long long offset) {
+    if (offset < 0) {
+        return 0;
+    }
+
     uint8_t data[4] = {0};
+    size_t total_size = 0;
 
-    void* src = memory_bank_get_ptr((size_t)offset);
+    pthread_mutex_lock(&g_bus_lock);
+    uint8_t* src = sysbus_resolve_ptr((uint64_t)offset, &total_size);
+    if (src) {
+        size_t avail = total_size - (size_t)offset;
+        if (avail > 4) {
+            avail = 4;
+        }
+        memcpy(data, src, avail);
+    }
+    pthread_mutex_unlock(&g_bus_lock);
 
-    //printf("MEM READ RESULT: Address=%p, DPI return=%x, Readback=%x, Match=%d\n",
-    //        (void*)((size_t)offset), *(unsigned int*)data, *(unsigned int*)data, 1);
-    //fflush(stdout);
-    
-    memcpy(&data, src, 4);
-
-    return  *((uint32_t*)data);
+    uint32_t val = 0;
+    memcpy(&val, data, 4);
+    return (int)val;
 }
 
 /**
  * DPI Callback: Called from RTL when DMA write access
  */
 int dpi_bank_write32_legacy(long long offset, int value) {
-    void* dst = memory_bank_get_ptr((size_t)offset);
-    //printf("MEM WRITE RESULT: Address=%p, Write data=%x, Write rc=0, Readback=%x, Match=1\n",
-    //        (void*)((size_t)offset), *(unsigned int*)&value, *(unsigned int*)&value);
-    memcpy(dst,  &value, 4);
-    //fflush(stdout);
-       
-    return 0;
+    if (offset < 0) {
+        return -1;
+    }
+
+    size_t total_size = 0;
+    int rc = -1;
+
+    pthread_mutex_lock(&g_bus_lock);
+    uint8_t* dst = sysbus_resolve_ptr((uint64_t)offset, &total_size);
+    if (dst) {
+        size_t avail = total_size - (size_t)offset;
+        if (avail > 4) {
+            avail = 4;
+        }
+        if (dma_window_active) {
+            uint64_t addr = (uint64_t)offset;
+            if (addr < dma_destination || addr - dma_destination >= dma_length) {
+                pthread_mutex_unlock(&g_bus_lock);
+                return -1;
+            }
+            uint64_t remaining = dma_length - (addr - dma_destination);
+            if (remaining < avail) avail = (size_t)remaining;
+        }
+        memcpy(dst, &value, avail);
+        rc = 0;
+    }
+    pthread_mutex_unlock(&g_bus_lock);
+
+    return rc;
 }
 
 
@@ -150,6 +278,16 @@ void dma_done_callback(void)
 {
     printf("DMA completed\n");
     fflush(stdout);   // keep ordering vs. printf_IMPORTANT output
+
+    pthread_mutex_lock(&g_dma_sync_lock);
+    g_dma_done_flag = 1;
+    void (*cb)(void) = g_dma_user_cb;
+    pthread_cond_broadcast(&g_dma_done_cond);
+    pthread_mutex_unlock(&g_dma_sync_lock);
+
+    if (cb) {
+        cb();
+    }
 }
 
 #ifdef __cplusplus

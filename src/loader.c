@@ -46,11 +46,12 @@ static enum ins_opcode_t get_opcode(char * opt) {
 
 struct pcb_t * load(const char * path) {
 	/* Create new PCB for the new process */
-	struct pcb_t * proc = (struct pcb_t * )malloc(sizeof(struct pcb_t));
+	/* calloc: every field (regs, mm, krnl, unused instruction arguments...) starts at 0 */
+	struct pcb_t * proc = (struct pcb_t * )calloc(1, sizeof(struct pcb_t));
 	proc->pid = avail_pid;
 	avail_pid++;
 	proc->page_table =
-		(struct page_table_t*)malloc(sizeof(struct page_table_t));
+		(struct page_table_t*)calloc(1, sizeof(struct page_table_t));
 	proc->bp = PAGE_SIZE;
 	proc->pc = 0;
 
@@ -62,15 +63,23 @@ struct pcb_t * load(const char * path) {
 	}
 	snprintf(proc->path, sizeof(proc->path), "%s", path);
 	char opcode[32];
-	proc->code = (struct code_seg_t*)malloc(sizeof(struct code_seg_t));
-	fscanf(file, "%u %u", &proc->priority, &proc->code->size);
-	proc->code->text = (struct inst_t*)malloc(
-		sizeof(struct inst_t) * proc->code->size
+	proc->code = (struct code_seg_t*)calloc(1, sizeof(struct code_seg_t));
+	if (fscanf(file, "%u %u", &proc->priority, &proc->code->size) != 2) {
+		printf("Invalid process description at '%s'\n", path);
+		exit(1);
+	}
+#ifdef MLQ_SCHED
+	/* default priority from the program file; the live priority from the
+	 * configuration file overwrites it later (see ld_routine in os.c) */
+	proc->prio = proc->priority;
+#endif
+	proc->code->text = (struct inst_t*)calloc(
+		proc->code->size, sizeof(struct inst_t)
 	);
 	uint32_t i = 0;
 	char buf[200];
 	for (i = 0; i < proc->code->size; i++) {
-		fscanf(file, "%s", opcode);
+		fscanf(file, "%31s", opcode);
 		proc->code->text[i].opcode = get_opcode(opcode);
 		switch(proc->code->text[i].opcode) {
 		case CALC:
@@ -114,6 +123,7 @@ struct pcb_t * load(const char * path) {
 			exit(1);
 		}
 	}
+	fclose(file);
 	return proc;
 }
 

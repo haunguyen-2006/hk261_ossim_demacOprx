@@ -1,12 +1,5 @@
-/*
- * Copyright (C) 2025 pdnguyen of HCMC University of Technology VNU-HCM
- */
-
-/* Sierra release
- * Source Code License Grant: The authors hereby grant to Licensee
- * personal permission to use and modify the Licensed Source Code
- * for the sole purpose of studying while attending the course CO2018.
- */
+#ifndef LIBMEM_H
+#define LIBMEM_H
 
 #include "common.h"
 
@@ -16,12 +9,25 @@
 #define SYSMEM_IO_READ 4
 #define SYSMEM_IO_WRITE 5
 
-extern struct vm_area_struct *get_vma_by_num(struct mm_struct *mm, int vmaid);
-int liballoc(struct pcb_t *, addr_t, uint32_t);
-int libfree(struct pcb_t *, uint32_t);
-int libread(struct pcb_t*, uint32_t, addr_t, uint32_t*);
-int libwrite(struct pcb_t*, BYTE, uint32_t, addr_t);
-int libkmem_malloc(struct pcb_t*, uint32_t, uint32_t);
-int libkmem_copy_from_user(struct pcb_t*, uint32_t, uint32_t, uint32_t, uint32_t);
-int libkmem_copy_to_user(struct pcb_t*, uint32_t, uint32_t, uint32_t, uint32_t);
-int libmem_dma_memcpy(struct pcb_t*, uint32_t, uint32_t, uint32_t, uint32_t);
+int liballoc(struct pcb_t *proc, addr_t size, uint32_t reg_index);
+int libfree(struct pcb_t *proc, uint32_t reg_index);
+int libread(struct pcb_t *proc, uint32_t source, addr_t offset, uint32_t *destination);
+int libwrite(struct pcb_t *proc, BYTE data, uint32_t destination, addr_t offset);
+int libkmem_malloc(struct pcb_t *caller, addr_t size, uint32_t reg_index);
+int libkmem_copy_from_user(struct pcb_t *caller, uint32_t source, uint32_t destination,
+                           uint32_t offset, uint32_t size);
+int libkmem_copy_to_user(struct pcb_t *caller, uint32_t source, uint32_t destination,
+                         uint32_t offset, uint32_t size);
+int __read_kernel_mem(struct pcb_t *caller, int vmaid, int rgid,
+                      addr_t offset, BYTE *data);
+int __write_kernel_mem(struct pcb_t *caller, int vmaid, int rgid,
+                       addr_t offset, BYTE value);
+int __read_user_mem(struct pcb_t *caller, int vmaid, int rgid,
+                    addr_t offset, BYTE *data);
+int __write_user_mem(struct pcb_t *caller, int vmaid, int rgid,
+                     addr_t offset, BYTE value);
+int libmem_dma_memcpy(struct pcb_t *caller, uint32_t src, uint32_t dst,
+                      uint32_t offset, uint32_t size);
+int free_pcb_memph(struct pcb_t *caller);
+
+#endif /* LIBMEM_H */

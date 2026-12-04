@@ -1,77 +1,71 @@
-/*
- * Copyright (C) 2026 pdnguyen of HCMC University of Technology VNU-HCM
- */
-
-/* Caitoa release
- * Source Code License Grant: The authors hereby grant to Licensee
- * personal permission to use and modify the Licensed Source Code
- * for the sole purpose of studying while attending the course CO2018.
- */
-
+/* Memory system-call entry: resolve the caller by PID inside the kernel. */
 #include "os-mm.h"
 #include "syscall.h"
 #include "libmem.h"
 #include "queue.h"
-#include <stdlib.h>
-
-#ifdef MM64
 #include "mm64.h"
-#else
-#include "mm.h"
-#endif
+#include <stdio.h>
+#include <stdint.h>
 
-/* Syscall chỉ nhận pid từ user space, nên phải tra lại PCB thật
- * trong running_list của kernel (tiến trình đang chạy nằm ở đây). */
 static struct pcb_t *find_proc_by_pid(struct krnl_t *krnl, uint32_t pid)
 {
-   if (krnl == NULL || krnl->running_list == NULL)
-      return NULL;
-
-   for (int i = 0; i < krnl->running_list->size; i++) {
-      struct pcb_t *p = krnl->running_list->proc[i];
-      if (p != NULL && p->pid == pid)
-         return p;
-   }
-   return NULL;
+    int i;
+    if (krnl == NULL || krnl->running_list == NULL)
+        return NULL;
+    for (i = 0; i < krnl->running_list->size; ++i) {
+        struct pcb_t *proc = krnl->running_list->proc[i];
+        if (proc != NULL && proc->pid == pid)
+            return proc;
+    }
+    return NULL;
 }
 
-/* a1 = mã thao tác (SYSMEM_*), a2/a3 = tham số tùy thao tác */
-int __sys_memmap(struct krnl_t *krnl, uint32_t pid, struct sc_regs* regs)
+int __sys_memmap(struct krnl_t *krnl, uint32_t pid, struct sc_regs *regs)
 {
-   int memop = regs->a1;
-   BYTE value;
+    struct pcb_t *caller;
+    addr_t address;
+    addr_t value;
+    BYTE byte_value;
+    int rc;
 
-   /* Không còn malloc PCB giả: dùng đúng PCB của process gọi syscall */
-   struct pcb_t *caller = find_proc_by_pid(krnl, pid);
-   if (caller == NULL) {
-      printf("sys_memmap: pid %u not found in running list\n", pid);
-      return -1;
-   }
+    if (krnl == NULL || regs == NULL)
+        return -1;
+    caller = find_proc_by_pid(krnl, pid);
+    if (caller == NULL) {
+        fprintf(stderr, "sys_memmap: PID %u is not currently running\n", pid);
+        return -1;
+    }
 
-   switch (memop) {
-   case SYSMEM_MAP_OP:
-            /* a2 = địa chỉ bắt đầu, a3 = số trang cần map */
-            vmap_pgd_memset(caller, regs->a2, regs->a3);
-            break;
-   case SYSMEM_INC_OP:
-            /* a2 = vmaid, a3 = số byte cần tăng (sbrk) */
-            return inc_vma_limit(caller, regs->a2, regs->a3);
-   case SYSMEM_SWP_OP:
-            /* a2 = frame cần đẩy ra, a3 = frame đích bên SWAP */
-            return __mm_swap_page(caller, regs->a2, regs->a3);
-   case SYSMEM_IO_READ:
-            /* Đọc 1 byte RAM tại a2, trả về cho user qua a3 */
-            MEMPHY_read(krnl->mram, regs->a2, &value);
-            regs->a3 = value;
-            break;
-   case SYSMEM_IO_WRITE:
-            /* Ghi byte a3 vào RAM tại địa chỉ a2 */
-            MEMPHY_write(krnl->mram, regs->a2, regs->a3);
-            break;
-   default:
-            printf("Memop code: %d\n", memop);
-            break;
-   }
+    switch ((int)regs->a1) {
+    case SYSMEM_MAP_OP:
+        if (regs->a3 > INT32_MAX)
+            return -1;
+        return vmap_pgd_memset(caller, (addr_t)regs->a2, (int)regs->a3);
 
-   return 0;
+    case SYSMEM_INC_OP:
+        return inc_vma_limit(caller, (int)regs->a2, (addr_t)regs->a3);
+
+    case SYSMEM_SWP_OP:
+        return __mm_swap_page(caller, (addr_t)regs->a2, (addr_t)regs->a3);
+
+    case SYSMEM_IO_READ:
+        address = (addr_t)regs->a2;
+        rc = MEMPHY_read(krnl->mram, address, &byte_value);
+        if (rc != 0)
+            return rc;
+        regs->a3 = (arg_t)(unsigned char)byte_value;
+        return 0;
+
+    case SYSMEM_IO_WRITE:
+        address = (addr_t)regs->a2;
+        value = (addr_t)regs->a3;
+        if (value > 0xffU)
+            return -1;
+        byte_value = (BYTE)(unsigned char)value;
+        return MEMPHY_write(krnl->mram, address, byte_value);
+
+    default:
+        fprintf(stderr, "sys_memmap: unsupported operation %d\n", (int)regs->a1);
+        return -1;
+    }
 }

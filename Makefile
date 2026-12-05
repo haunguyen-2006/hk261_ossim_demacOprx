@@ -127,11 +127,29 @@ $(OBJ)/verilated.o: $(VERILATOR_ROOT)/include/verilated.cpp
 $(OBJ)/verilated_%.o: $(VERILATOR_ROOT)/include/verilated_%.cpp
 	$(CXX_MAKE) $(CXXFLAGS) -DDEBUG_ENABLED=1 -I$(VERILATOR_ROOT)/include $< -o $@
 
+# Harnesses that exercise the memory subsystem with the REAL Verilated DMA.
+#   make verify && ./verify_mm_rtl      functional checks (26)
+#   make race   && ./race_mm_rtl [n]    multi-thread stress (n runs per RAM size)
+HARNESS_OBJ = $(filter-out $(OBJ)/os.o, $(OS_OBJ))
+
+$(OBJ)/verify_mm_rtl.o: tests/verify_mm_rtl.c tests/rtl_common.h ${HEADER} $(OBJ)
+	$(MAKE) -Itests $(CFLAGS) $< -o $@
+
+$(OBJ)/race_mm_rtl.o: tests/race_mm_rtl.c tests/rtl_common.h ${HEADER} $(OBJ)
+	$(MAKE) -Itests $(CFLAGS) $< -o $@
+
+verify: $(OBJ) syscalltbl.lst $(HARNESS_OBJ) $(OBJ)/verify_mm_rtl.o
+	$(CXX) $(LFLAGS) $(HARNESS_OBJ) $(OBJ)/verify_mm_rtl.o -o verify_mm_rtl $(LIB)
+
+race: $(OBJ) syscalltbl.lst $(HARNESS_OBJ) $(OBJ)/race_mm_rtl.o
+	$(CXX) $(LFLAGS) $(HARNESS_OBJ) $(OBJ)/race_mm_rtl.o -o race_mm_rtl $(LIB)
+
+
 # Prepare objectives container
 $(OBJ):
 	mkdir -p $(OBJ)
 
 clean:
 	rm -f $(SRC)/*.lst
-	rm -f $(OBJ)/*.o os sched mem pdg dma_testbench *.vcd
+	rm -f $(OBJ)/*.o os sched mem pdg dma_testbench verify_mm_rtl race_mm_rtl *.vcd
 	rm -rf $(OBJ)

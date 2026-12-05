@@ -29,5 +29,9 @@ int __write_user_mem(struct pcb_t *caller, int vmaid, int rgid,
 int libmem_dma_memcpy(struct pcb_t *caller, uint32_t src, uint32_t dst,
                       uint32_t offset, uint32_t size);
 int free_pcb_memph(struct pcb_t *caller);
+/* Wait for every submitted DMA transfer and release the frame pins taken for them. */
+void dma_quiesce(void);
+/* Return every kernel (kmalloc) region still owned by the process. */
+int libkmem_release_all(struct pcb_t *caller);
 
 #endif /* LIBMEM_H */

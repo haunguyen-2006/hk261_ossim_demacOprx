@@ -96,6 +96,7 @@ struct framephy_struct {
     struct framephy_struct *fp_next;
     struct mm_struct *owner;
     addr_t pgn;
+    int pins;           /* >0: frame must not be evicted (DMA in flight) */
 };
 
 struct memphy_struct {

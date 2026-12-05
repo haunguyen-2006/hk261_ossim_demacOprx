@@ -85,14 +85,16 @@ switch (ins.opcode)
 		break;
 	case ALLOC:
 #ifdef MM_PAGING
-		stat = liballoc(proc, ins.arg_0, ins.arg_1);
+		if (ins.arg_1 < sizeof(proc->regs) / sizeof(proc->regs[0]))
+			stat = liballoc(proc, ins.arg_0, ins.arg_1);
 #else
 		stat = alloc(proc, ins.arg_0, ins.arg_1);
 #endif
 		break;
 #ifdef MM_PAGING		
 	case KMALLOC:
-		stat = libkmem_malloc(proc, ins.arg_0, ins.arg_1);
+		if (ins.arg_1 < sizeof(proc->regs) / sizeof(proc->regs[0]))
+			stat = libkmem_malloc(proc, ins.arg_0, ins.arg_1);
 		break;
 	case COPY_FROM_USER:
 		stat = libkmem_copy_from_user(proc, ins.arg_0, ins.arg_1, ins.arg_2, ins.arg_3);
@@ -113,7 +115,12 @@ switch (ins.opcode)
 		break;
 	case READ:
 #ifdef MM_PAGING
-		stat = libread(proc, ins.arg_0, ins.arg_1, (uint32_t*) &ins.arg_2);
+	{
+		uint32_t value = 0;
+		stat = libread(proc, ins.arg_0, ins.arg_1, &value);
+		if (stat == 0 && ins.arg_2 < 10)
+			proc->regs[ins.arg_2] = value; /* store into destination register */
+	}
 #else
 		stat = read(proc, ins.arg_0, ins.arg_1, ins.arg_2);
 #endif

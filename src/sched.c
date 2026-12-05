@@ -58,12 +58,29 @@ void init_scheduler(void) {
 	pthread_mutex_init(&queue_lock, NULL);
 }
 
+void finish_scheduler(void) {
+	pthread_mutex_destroy(&queue_lock);
+}
+
 /* Called when a process has finished: remove it from running_list so that
  * no dangling pointer is left behind (os.c calls it right before free(proc)). */
 void finish_proc(struct pcb_t * proc) {
 	pthread_mutex_lock(&queue_lock);
 	purgequeue(&running_list, proc);
 	pthread_mutex_unlock(&queue_lock);
+}
+
+struct pcb_t * sched_find_running(uint32_t pid) {
+	struct pcb_t * found = NULL;
+	pthread_mutex_lock(&queue_lock);
+	for (int i = 0; i < running_list.size; i++) {
+		if (running_list.proc[i] != NULL && running_list.proc[i]->pid == pid) {
+			found = running_list.proc[i];
+			break;
+		}
+	}
+	pthread_mutex_unlock(&queue_lock);
+	return found;
 }
 
 #ifdef MLQ_SCHED

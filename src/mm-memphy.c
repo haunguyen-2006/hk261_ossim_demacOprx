@@ -258,29 +258,140 @@ int MEMPHY_mark_usedfp(struct memphy_struct *mp, addr_t fpn,
     return 0;
 }
 
+/* Take the oldest evictable frame. Frames pinned for DMA and frames owned by
+ * the shared kernel address space (kmalloc memory) are never evicted. */
 int MEMPHY_take_oldest_usedfp(struct memphy_struct *mp, addr_t *retfpn,
                               struct mm_struct **owner, addr_t *pgn)
 {
-    struct framephy_struct *node;
+    struct framephy_struct *node, *prev = NULL;
     if (mp == NULL || retfpn == NULL || owner == NULL || pgn == NULL)
         return -1;
 
     if (MEMPHY_lock(mp) != 0)
         return -1;
-    node = mp->used_fp_list;
+    for (node = mp->used_fp_list; node != NULL; prev = node, node = node->fp_next) {
+        if (node->pins > 0)
+            continue;
+        if (node->owner != NULL && node->owner->owner == NULL)
+            continue; /* kernel memory is non-swappable */
+        break;
+    }
     if (node == NULL) {
         MEMPHY_unlock(mp);
         return -1;
     }
-    mp->used_fp_list = node->fp_next;
-    if (mp->used_fp_list == NULL)
-        mp->used_fp_tail = NULL;
+    if (prev != NULL)
+        prev->fp_next = node->fp_next;
+    else
+        mp->used_fp_list = node->fp_next;
+    if (mp->used_fp_tail == node)
+        mp->used_fp_tail = prev;
     *retfpn = node->fpn;
     *owner = node->owner;
     *pgn = node->pgn;
     free(node);
     MEMPHY_unlock(mp);
     return 0;
+}
+
+/* Adjust the pin count of a used frame. Returns -1 if the frame is not tracked. */
+int MEMPHY_pin(struct memphy_struct *mp, addr_t fpn, int delta)
+{
+    struct framephy_struct *node;
+    int rc = -1;
+    if (mp == NULL || MEMPHY_lock(mp) != 0)
+        return -1;
+    for (node = mp->used_fp_list; node != NULL; node = node->fp_next) {
+        if (node->fpn == fpn) {
+            node->pins += delta;
+            if (node->pins < 0)
+                node->pins = 0;
+            rc = 0;
+            break;
+        }
+    }
+    MEMPHY_unlock(mp);
+    return rc;
+}
+
+/* Claim `count` physically consecutive free frames in one atomic step
+ * (first-fit). Frame i is recorded as used by `owner` for page first_pgn+i. */
+int MEMPHY_alloc_contiguous(struct memphy_struct *mp, addr_t count,
+                            struct mm_struct *owner, addr_t first_pgn,
+                            addr_t *first_fpn)
+{
+    addr_t total, i, run = 0, start = UINT64_MAX;
+    struct framephy_struct *node, **link;
+    unsigned char *available;
+
+    if (!mp || !owner || !first_fpn || count == 0)
+        return -1;
+    total = mp->maxsz / PAGING_PAGESZ;
+    if (count > total || MEMPHY_lock(mp) != 0)
+        return -1;
+    available = calloc(total, 1);
+    if (!available) {
+        MEMPHY_unlock(mp);
+        return -1;
+    }
+    for (node = mp->free_fp_list; node; node = node->fp_next)
+        available[node->fpn] = 1;
+
+    /* A shared boundary page fixes the physical start of the whole run. */
+    for (node = mp->used_fp_list; node; node = node->fp_next) {
+        if (node->owner != owner || node->pgn < first_pgn)
+            continue;
+        addr_t offset = node->pgn - first_pgn;
+        if (offset >= count)
+            continue;
+        if (node->fpn < offset ||
+            (start != UINT64_MAX && node->fpn - offset != start))
+            goto unavailable;
+        start = node->fpn - offset;
+        available[node->fpn] = 1;
+    }
+    if (start == UINT64_MAX) {
+        for (i = 0; i < total; ++i) {
+            run = available[i] ? run + 1 : 0;
+            if (run == count) {
+                start = i + 1 - count;
+                break;
+            }
+        }
+    }
+    if (start > total - count || start + count - 1 > 0x1ffffffffULL)
+        goto unavailable;
+    for (i = 0; i < count; ++i)
+        if (!available[start + i])
+            goto unavailable;
+
+    /* Move existing list nodes only after validating the complete run. */
+    link = &mp->free_fp_list;
+    while ((node = *link) != NULL) {
+        if (node->fpn < start || node->fpn - start >= count) {
+            link = &node->fp_next;
+            continue;
+        }
+        *link = node->fp_next;
+        node->fp_next = NULL;
+        node->owner = owner;
+        node->pgn = first_pgn + (node->fpn - start);
+        node->pins = 0;
+        if (mp->used_fp_tail)
+            mp->used_fp_tail->fp_next = node;
+        else
+            mp->used_fp_list = node;
+        mp->used_fp_tail = node;
+    }
+    *first_fpn = start;
+    free(available);
+    MEMPHY_unlock(mp);
+    return 0;
+
+unavailable:
+    free(available);
+    MEMPHY_unlock(mp);
+    return -1;
 }
 
 int MEMPHY_dump(struct memphy_struct *mp)

@@ -49,6 +49,9 @@ int dpi_bank_read32_legacy(long long offset);
 // DPI Callback: Called from RTL when DMA write access
 int dpi_bank_write32_legacy(long long offset, int value);
 
+// Wait until all submitted DMA transfers are finished (no-op if none pending)
+void sysbus_dma_sync(void);
+
 // DPI Callback: Called from RTL when DMA transfer completes
 void dma_done_callback(void);
 #ifdef __cplusplus

@@ -27,6 +27,8 @@ void put_proc(struct pcb_t * proc);
 /* Add a new process to ready queue */
 void add_proc(struct pcb_t * proc);
 void finish_proc(struct pcb_t * proc);
+/* Look a running process up by PID while holding the scheduler lock. */
+struct pcb_t * sched_find_running(uint32_t pid);
 #ifdef __cplusplus
 }
 #endif

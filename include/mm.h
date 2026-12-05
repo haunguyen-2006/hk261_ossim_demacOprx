@@ -106,6 +106,14 @@ int mm64_get_page_frame_for_mm(struct pcb_t *caller, struct mm_struct *mm,
                                addr_t pgn, addr_t *fpn, int write_access);
 int mm64_unmap_page(struct mm_struct *mm, struct krnl_t *krnl, addr_t pgn);
 int mm64_translate(struct pcb_t *caller, int kernel_space, addr_t vaddr, addr_t *physical_addr);
+/* Like mm64_translate, but atomically pins the backing RAM frame (returned in
+ * *pinned_fpn) so it cannot be evicted until MEMPHY_pin(.., -1) is called. */
+int mm64_translate_pin(struct pcb_t *caller, int kernel_space, addr_t vaddr,
+                       addr_t *physical_addr, addr_t *pinned_fpn);
+/* Read/write one byte of a virtual page entirely under the MM lock, so the
+ * frame cannot be evicted between translation and the actual access. */
+int mm64_access_byte(struct pcb_t *caller, struct mm_struct *mm, addr_t pgn,
+                     addr_t offset, int write, BYTE *data);
 void mm_print_stats(const struct mm_struct *mm, const char *label);
 int free_pcb_memph(struct pcb_t *caller);
 
@@ -137,6 +145,10 @@ int MEMPHY_put_freefp(struct memphy_struct *mp, addr_t fpn);
 int MEMPHY_mark_usedfp(struct memphy_struct *mp, addr_t fpn, struct mm_struct *owner, addr_t pgn);
 int MEMPHY_take_oldest_usedfp(struct memphy_struct *mp, addr_t *fpn,
                               struct mm_struct **owner, addr_t *pgn);
+int MEMPHY_alloc_contiguous(struct memphy_struct *mp, addr_t count,
+                            struct mm_struct *owner, addr_t first_pgn, addr_t *first_fpn);
+int MEMPHY_pin(struct memphy_struct *mp, addr_t fpn, int delta);
+int mm64_map_kernel_contiguous(struct pcb_t *caller, addr_t start, addr_t size);
 int MEMPHY_read(struct memphy_struct *mp, addr_t addr, BYTE *value);
 int MEMPHY_write(struct memphy_struct *mp, addr_t addr, BYTE data);
 int MEMPHY_dump(struct memphy_struct *mp);

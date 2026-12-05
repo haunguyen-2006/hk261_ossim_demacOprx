@@ -15,7 +15,7 @@
 #define MAX_PRIO 140
 
 #define MM_PAGING
-//#define MM_FIXED_MEMSZ
+/* Define MM_FIXED_MEMSZ only for legacy inputs without a RAM/SWAP line. */
 //#define VMDBG 1
 //#define MMDBG 1
 #define IODUMP 1

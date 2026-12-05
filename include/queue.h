@@ -4,7 +4,7 @@
 
 #include "common.h"
 
-#define MAX_QUEUE_SIZE 50
+#define MAX_QUEUE_SIZE 256
 
 struct queue_t {
 	struct pcb_t * proc[MAX_QUEUE_SIZE];

@@ -196,7 +196,19 @@ void sysbus_dma_finished(void) {
 void sysbus_dma_wait_done(void) {
     pthread_mutex_lock(&g_dma_sync_lock);
     uint64_t target = g_dma_submitted;
-    while (target ? g_dma_finished < target : !g_dma_done_flag) {
+    while (g_dma_finished < target) {
+        pthread_cond_wait(&g_dma_done_cond, &g_dma_sync_lock);
+    }
+    pthread_mutex_unlock(&g_dma_sync_lock);
+}
+
+/* Block until every DMA transfer submitted so far has finished.
+ * Returns immediately when nothing is in flight (unlike sysbus_dma_wait_done,
+ * which would wait forever if no DMA was ever submitted). */
+void sysbus_dma_sync(void) {
+    pthread_mutex_lock(&g_dma_sync_lock);
+    uint64_t target = g_dma_submitted;
+    while (g_dma_finished < target) {
         pthread_cond_wait(&g_dma_done_cond, &g_dma_sync_lock);
     }
     pthread_mutex_unlock(&g_dma_sync_lock);

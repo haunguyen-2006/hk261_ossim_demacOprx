@@ -3,21 +3,16 @@
 #include "syscall.h"
 #include "libmem.h"
 #include "queue.h"
+#include "sched.h"
 #include "mm64.h"
 #include <stdio.h>
 #include <stdint.h>
 
 static struct pcb_t *find_proc_by_pid(struct krnl_t *krnl, uint32_t pid)
 {
-    int i;
-    if (krnl == NULL || krnl->running_list == NULL)
+    if (krnl == NULL)
         return NULL;
-    for (i = 0; i < krnl->running_list->size; ++i) {
-        struct pcb_t *proc = krnl->running_list->proc[i];
-        if (proc != NULL && proc->pid == pid)
-            return proc;
-    }
-    return NULL;
+    return sched_find_running(pid); /* takes the scheduler lock */
 }
 
 int __sys_memmap(struct krnl_t *krnl, uint32_t pid, struct sc_regs *regs)

@@ -1,4 +1,3 @@
-<<<<<<< HEAD
 # demacOprx - OS Simulation for CO2018
 
 Operating System Simulation with DMA (Verilator RTL) for HCMC University of Technology Course CO2018.
@@ -31,6 +30,3 @@ Ubuntu Virtual Machine image for Intel-x86 and AARCH64 (required HCMUT.SSO syste
 ## License
 
 See [LICENSE](LICENSE) — educational use only for CO2018.
-=======
-# hk261_ossim_demacOprx
->>>>>>> 8fcf15df81f62890f090f195c24e13b4325020bf

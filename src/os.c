@@ -24,6 +24,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 
+#include "libmem.h"
 #include "sysbus.h"
 #include "dpi_rtl.h"
 
@@ -87,6 +88,13 @@ static void * cpu_routine(void * args) {
 			printf("\tCPU %d: Processed %2d has finished\n",
 				id ,proc->pid);
 			finish_proc(proc);
+#ifdef MM_PAGING
+			/* give RAM/SWAP frames and page tables back to the system */
+			mm_print_stats(proc->mm, "at exit");
+			if (free_pcb_memph(proc) != 0)
+				fprintf(stderr, "PID %u: cannot release memory\n", proc->pid);
+			free(proc->mm);
+#endif
 			free(proc);
 			proc = get_proc();
 			time_left = 0;
@@ -115,7 +123,10 @@ static void * cpu_routine(void * args) {
 		}
 		
 		/* Run current process */
-		run(proc);
+		if (run(proc) != 0)
+			/* Report failed instructions instead of silently ignoring them. */
+			fprintf(stderr, "PID %u: instruction %u (%s) failed\n",
+				proc->pid, proc->pc - 1, proc->path);
 		time_left--;
 		next_slot(timer_id);
 	}
@@ -126,19 +137,17 @@ static void * cpu_routine(void * args) {
 
 static void * co_processor(void *arg) {
     (void)arg;
-    /* TODO: Initialize the internal Verilator RTL simulation.
-	 *       This is necessary to ensure that the RTL simulation is ready for DPI calls.
-      */
+    /* Initialize the internal Verilator RTL simulation so it is ready for
+	 * DPI calls. */
     if (rtl_dma_init_simulation() != 0) {
         printf("Cannot initialize RTL simulation\n");
         return (void*)1;
     }
 	
-	/* TODO: This asynchronous implementation of DMA
-     *        DMA completion callback is not yet implemented in this testbench
-     */
-    // Install callback handler
-    //dma_done_callback();  // Call the callback to signal DMA completion
+	/* Asynchronous operation is implemented in dma_c_testbench.cpp (a DMA
+	 * worker thread owns the RTL channel) and sysbus.c (submit/finish counters,
+	 * sysbus_dma_sync). The CPU submits through do_dma() and only waits when it
+	 * touches the buffers (dma_quiesce in libmem.c). */
     return NULL;
 }
 
@@ -152,15 +161,17 @@ static void * ld_routine(void * args) {
 	struct timer_id_t * timer_id = (struct timer_id_t*)args;
 #endif
 	int i = 0;
-  /* TODO init kernel page table directory */
+  /* init kernel page table directory */
 #ifdef MM64
-	os.krnl_pgd = (addr_t*)malloc(PAGING64_MAX_PGN * sizeof(addr_t));
+	/* The kernel address space lives in os.mm (see init_mm below); the legacy
+	 * krnl_* directory pointers are unused. */
+	os.krnl_pgd = NULL;
 	os.krnl_p4d = NULL;
 	os.krnl_pud = NULL;
 	os.krnl_pmd = NULL;
 	os.krnl_pt = NULL;
 #else
-	os.krnl_pgd = (uint32_t*)malloc(PAGING_MAX_PGN * sizeof(uint32_t));
+	os.krnl_pgd = (uint32_t*)calloc(PAGING_MAX_PGN, sizeof(uint32_t));
 #endif
 	i=0;
 	printf("ld_routine\n");
@@ -330,6 +341,18 @@ int main(int argc, char * argv[]) {
 
 	/* Stop timer */
 	stop_timer();
+
+	/* The co-processor thread only initialises the RTL; reap it. */
+	pthread_join(*dma, NULL);
+	free(dma);
+#ifdef MM64
+	if (os.mm != NULL) {
+		(void)mm_release_physical_pages(os.mm, &os);
+		(void)mm_destroy(os.mm);
+		free(os.mm);
+		os.mm = NULL;
+	}
+#endif
 
 	return 0;
 

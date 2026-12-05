@@ -209,6 +209,11 @@ static int mm64_get_ram_frame_locked(struct pcb_t *caller, struct mm_struct *mm,
 
     if (MEMPHY_get_freefp(krnl->mram, fpn) == 0)
         return 0;
+    if (mm64_evict_one_locked(krnl, fpn) == 0)
+        return 0;
+    /* Everything left may be pinned by in-flight DMA: finish those transfers,
+       drop their pins and try once more. */
+    dma_quiesce();
     return mm64_evict_one_locked(krnl, fpn);
 }
 
@@ -320,10 +325,12 @@ int pte_set_swap(struct pcb_t *caller, addr_t pgn, int swptyp, addr_t swpoff)
     return pte_set_swap_mm(caller->mm, pgn, swptyp, swpoff);
 }
 
-int mm64_get_page_frame_for_mm(struct pcb_t *caller, struct mm_struct *mm,
-                               addr_t pgn, addr_t *fpn, int write_access)
+/* Resolve (and if needed fault in) a page. Caller must hold mm64_lock.
+ * When pin != 0 the RAM frame's pin count is raised before returning. */
+static int mm64_get_frame_locked(struct pcb_t *caller, struct mm_struct *mm,
+                                 addr_t pgn, addr_t *fpn, int write_access, int pin)
 {
-    struct krnl_t *krnl;
+    struct krnl_t *krnl = caller->krnl;
     addr_t *pte_ptr;
     addr_t pte_value;
     addr_t allocated_fpn;
@@ -332,31 +339,19 @@ int mm64_get_page_frame_for_mm(struct pcb_t *caller, struct mm_struct *mm,
     addr_t swap_fpn = 0;
     struct memphy_struct *swap_device = NULL;
 
-    if (caller == NULL || caller->krnl == NULL || mm == NULL || fpn == NULL ||
-        !mm64_page_number_valid(pgn) ||
-        (mm != caller->mm && mm != caller->krnl->mm))
-        return -1;
-    krnl = caller->krnl;
-    if (krnl->mram == NULL)
-        return -1;
-
-    pthread_mutex_lock(&mm64_lock);
     pte_ptr = mm64_get_pte_ptr_locked(mm, pgn, 1);
-    if (pte_ptr == NULL) {
-        pthread_mutex_unlock(&mm64_lock);
+    if (pte_ptr == NULL)
         return -1;
-    }
     pte_value = *pte_ptr;
 
     if (PAGING_PAGE_PRESENT(pte_value)) {
         *fpn = PAGING_FPN(pte_value);
-        if (*fpn >= krnl->mram->maxsz / PAGING64_PAGESZ) {
-            pthread_mutex_unlock(&mm64_lock);
+        if (*fpn >= krnl->mram->maxsz / PAGING64_PAGESZ)
             return -1;
-        }
         if (write_access)
             *pte_ptr |= PAGING_PTE_DIRTY_MASK;
-        pthread_mutex_unlock(&mm64_lock);
+        if (pin)
+            (void)MEMPHY_pin(krnl->mram, *fpn, 1);
         return 0;
     }
 
@@ -364,32 +359,24 @@ int mm64_get_page_frame_for_mm(struct pcb_t *caller, struct mm_struct *mm,
     if (was_swapped) {
         swap_type = (int)PAGING_PTE_SWPTYP(pte_value);
         swap_fpn = PAGING_PTE_SWP(pte_value);
-        if (swap_type < 0 || swap_type >= PAGING_MAX_MMSWP) {
-            pthread_mutex_unlock(&mm64_lock);
+        if (swap_type < 0 || swap_type >= PAGING_MAX_MMSWP)
             return -1;
-        }
         swap_device = mm64_swap_device(krnl, swap_type);
         if (swap_device == NULL ||
-            swap_fpn >= swap_device->maxsz / PAGING64_PAGESZ) {
-            pthread_mutex_unlock(&mm64_lock);
+            swap_fpn >= swap_device->maxsz / PAGING64_PAGESZ)
             return -1;
-        }
     }
 
     mm->page_faults++;
-    if (mm64_get_ram_frame_locked(caller, mm, pgn, &allocated_fpn) != 0) {
-        pthread_mutex_unlock(&mm64_lock);
+    if (mm64_get_ram_frame_locked(caller, mm, pgn, &allocated_fpn) != 0)
         return -1;
-    }
+    /* The eviction above may have rewritten PTEs but never this table path. */
 
     if (was_swapped) {
         if (mm64_copy_page(swap_device, swap_fpn, krnl->mram, allocated_fpn) != 0) {
             (void)MEMPHY_put_freefp(krnl->mram, allocated_fpn);
-            pthread_mutex_unlock(&mm64_lock);
             return -1;
         }
-        (void)MEMPHY_put_freefp(swap_device, swap_fpn);
-        mm->swap_ins++;
     } else {
         addr_t byte_offset = allocated_fpn * PAGING64_PAGESZ;
         MEMPHY_lock(krnl->mram);
@@ -399,15 +386,62 @@ int mm64_get_page_frame_for_mm(struct pcb_t *caller, struct mm_struct *mm,
 
     if (init_pte(pte_ptr, 1, allocated_fpn, write_access, 0, 0, 0) != 0 ||
         MEMPHY_mark_usedfp(krnl->mram, allocated_fpn, mm, pgn) != 0) {
-        *pte_ptr = 0;
+        /* Roll back: keep the page's previous (possibly swapped) mapping and
+           its swap slot, so no data is lost. */
+        *pte_ptr = pte_value;
         (void)MEMPHY_put_freefp(krnl->mram, allocated_fpn);
-        pthread_mutex_unlock(&mm64_lock);
         return -1;
     }
-
+    /* Only now is the swap slot no longer needed. */
+    if (was_swapped) {
+        (void)MEMPHY_put_freefp(swap_device, swap_fpn);
+        mm->swap_ins++;
+    }
+    if (pin)
+        (void)MEMPHY_pin(krnl->mram, allocated_fpn, 1);
     *fpn = allocated_fpn;
-    pthread_mutex_unlock(&mm64_lock);
     return 0;
+}
+
+static int mm64_check_args(struct pcb_t *caller, struct mm_struct *mm,
+                           addr_t pgn, addr_t *fpn)
+{
+    return !(caller == NULL || caller->krnl == NULL || mm == NULL || fpn == NULL ||
+             !mm64_page_number_valid(pgn) ||
+             (mm != caller->mm && mm != caller->krnl->mm) ||
+             caller->krnl->mram == NULL);
+}
+
+int mm64_get_page_frame_for_mm(struct pcb_t *caller, struct mm_struct *mm,
+                               addr_t pgn, addr_t *fpn, int write_access)
+{
+    int rc;
+    if (!mm64_check_args(caller, mm, pgn, fpn))
+        return -1;
+    pthread_mutex_lock(&mm64_lock);
+    rc = mm64_get_frame_locked(caller, mm, pgn, fpn, write_access, 0);
+    pthread_mutex_unlock(&mm64_lock);
+    return rc;
+}
+
+int mm64_access_byte(struct pcb_t *caller, struct mm_struct *mm, addr_t pgn,
+                     addr_t offset, int write, BYTE *data)
+{
+    addr_t fpn;
+    int rc;
+    if (data == NULL || offset >= PAGING64_PAGESZ ||
+        !mm64_check_args(caller, mm, pgn, &fpn))
+        return -1;
+    pthread_mutex_lock(&mm64_lock);
+    rc = mm64_get_frame_locked(caller, mm, pgn, &fpn, write, 0);
+    if (rc == 0) {
+        addr_t physical = fpn * PAGING64_PAGESZ + offset;
+        /* Still under mm64_lock: the frame cannot be evicted or reassigned. */
+        rc = write ? MEMPHY_write(caller->krnl->mram, physical, *data)
+                   : MEMPHY_read(caller->krnl->mram, physical, data);
+    }
+    pthread_mutex_unlock(&mm64_lock);
+    return rc;
 }
 
 int mm64_get_page_frame(struct pcb_t *caller, addr_t pgn, addr_t *fpn,
@@ -418,13 +452,13 @@ int mm64_get_page_frame(struct pcb_t *caller, addr_t pgn, addr_t *fpn,
     return mm64_get_page_frame_for_mm(caller, caller->mm, pgn, fpn, write_access);
 }
 
-int mm64_translate(struct pcb_t *caller, int kernel_space, addr_t vaddr,
-                   addr_t *physical_addr)
+static int mm64_translate_impl(struct pcb_t *caller, int kernel_space, addr_t vaddr,
+                               addr_t *physical_addr, addr_t *pinned_fpn)
 {
     struct mm_struct *target_mm;
     struct vm_rg_struct *regions;
     addr_t fpn, pgn, offset;
-    int i, covered = 0;
+    int i, covered = 0, rc;
 
     if (caller == NULL || caller->krnl == NULL || physical_addr == NULL ||
         !mm64_is_canonical(vaddr))
@@ -456,12 +490,31 @@ int mm64_translate(struct pcb_t *caller, int kernel_space, addr_t vaddr,
 
     pgn = PAGING_PGN(vaddr);
     offset = PAGING_OFFST(vaddr);
-    if (mm64_get_page_frame_for_mm(caller, target_mm, pgn, &fpn, 0) != 0)
+    if (!mm64_check_args(caller, target_mm, pgn, &fpn))
         return -1;
-    if (fpn > (UINT64_MAX - offset) / PAGING64_PAGESZ)
+    pthread_mutex_lock(&mm64_lock);
+    rc = mm64_get_frame_locked(caller, target_mm, pgn, &fpn, 0, pinned_fpn != NULL);
+    pthread_mutex_unlock(&mm64_lock);
+    if (rc != 0)
         return -1;
     *physical_addr = fpn * PAGING64_PAGESZ + offset;
+    if (pinned_fpn != NULL)
+        *pinned_fpn = fpn;
     return 0;
+}
+
+int mm64_translate(struct pcb_t *caller, int kernel_space, addr_t vaddr,
+                   addr_t *physical_addr)
+{
+    return mm64_translate_impl(caller, kernel_space, vaddr, physical_addr, NULL);
+}
+
+int mm64_translate_pin(struct pcb_t *caller, int kernel_space, addr_t vaddr,
+                       addr_t *physical_addr, addr_t *pinned_fpn)
+{
+    if (pinned_fpn == NULL)
+        return -1;
+    return mm64_translate_impl(caller, kernel_space, vaddr, physical_addr, pinned_fpn);
 }
 
 int mm64_unmap_page(struct mm_struct *mm, struct krnl_t *krnl, addr_t pgn)
@@ -953,10 +1006,48 @@ void mm_print_stats(const struct mm_struct *mm, const char *label)
            (unsigned long long)mm->swap_outs);
 }
 
+/* Reserve physical frames and publish all kernel PTEs as one mapping. */
+int mm64_map_kernel_contiguous(struct pcb_t *caller, addr_t start, addr_t size)
+{
+    if (!caller || !caller->krnl || !caller->krnl->mm || !caller->krnl->mram ||
+        !size || size - 1 > UINT64_MAX - start)
+        return -1;
+    struct mm_struct *mm = caller->krnl->mm;
+    struct memphy_struct *ram = caller->krnl->mram;
+    addr_t first = PAGING_PGN(start);
+    addr_t count = PAGING_PGN(start + size - 1) - first + 1;
+    addr_t frame, i;
+    int rc = -1;
+
+    if (count > ram->maxsz / PAGING_PAGESZ)
+        return -1;
+    pthread_mutex_lock(&mm64_lock);
+    /* Prepare PTE storage before claiming frames, so publication cannot
+       fail halfway through because of a page-table allocation. */
+    for (i = 0; i < count; ++i) {
+        addr_t *pte = mm64_get_pte_ptr_locked(mm, first + i, 1);
+        if (!pte || (*pte && !PAGING_PAGE_PRESENT(*pte)))
+            goto out;
+    }
+    if (MEMPHY_alloc_contiguous(ram, count, mm, first, &frame) != 0)
+        goto out;
+    for (i = 0; i < count; ++i) {
+        addr_t *pte = mm64_get_pte_ptr_locked(mm, first + i, 0);
+        if (!*pte)
+            init_pte(pte, 1, frame + i, 0, 0, 0, 0);
+    }
+    rc = 0;
+out:
+    pthread_mutex_unlock(&mm64_lock);
+    return rc;
+}
+
 int free_pcb_memph(struct pcb_t *caller)
 {
     if (caller == NULL || caller->mm == NULL || caller->krnl == NULL)
         return -1;
+    dma_quiesce();                    /* no DMA may still touch our frames */
+    (void)libkmem_release_all(caller); /* give back kmalloc memory */
     if (mm_release_physical_pages(caller->mm, caller->krnl) != 0)
         return -1;
     return mm_destroy(caller->mm);
